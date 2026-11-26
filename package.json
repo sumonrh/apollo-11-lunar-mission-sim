@@ -1,0 +1,20 @@
+{
+  "name": "apollo-11-lunar-mission-sim",
+  "version": "1.0.0",
+  "description": "Interactive Three.js N-body Sun-Earth-Moon and Apollo 11 mission simulation with an AGC/DSKY-inspired guidance layer.",
+  "scripts": {
+    "start": "node server.js",
+    "build:standalone": "node build-standalone.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "private": true,
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

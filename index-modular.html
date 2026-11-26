@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+  <meta name="theme-color" content="#03070a">
+  <title>Apollo 11 · A Mission Simulation</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js",
+        "three/addons/": "./vendor/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <div id="viewport" aria-hidden="true"></div>
+    <div id="labels"></div>
+    <div id="ui-root"></div>
+
+    <div id="loading" class="loading-screen">
+      <div class="loading-stars"></div>
+      <div class="loading-grid"></div>
+      <div class="loading-vignette"></div>
+      <div class="intro">
+        <div class="intro-top">
+          <span class="intro-kicker">MISSION SIMULATION · 16–24 JUL 1969</span>
+          <span class="intro-coord">LAUNCH COMPLEX 39A · SIM</span>
+        </div>
+        <div class="intro-mark">
+          <div class="mark-ring"><span>A</span><span class="mark-eagle">11</span></div>
+          <div class="mark-lines"><i></i><i></i><i></i></div>
+        </div>
+        <h1 class="intro-title">APOLLO <span>11</span></h1>
+        <div class="intro-sub">SUN <i>·</i> EARTH <i>·</i> MOON <i>·</i> MARE TRANQUILLITATIS</div>
+        <p class="intro-copy">
+          An interactive N-body reconstruction of the first crewed lunar landing.
+          Real gravity, a self-consistent N-body ephemeris, and a guidance computer ported from the
+          Comanche055 and Luminary099 flight programs.
+        </p>
+        <div class="intro-specs">
+          <div><span>INTEGRATOR</span><b>RK4 · ADAPTIVE</b></div>
+          <div><span>FRAME</span><b>TRUE SI / CAMERA-RELATIVE</b></div>
+          <div><span>GUIDANCE</span><b>AGC · P11 / P30 / P63 / P64 / P66</b></div>
+        </div>
+        <div class="load-block">
+          <div class="load-line"><span id="loadingStatus">INITIALIZING FLIGHT DYNAMICS…</span><span id="loadingPct">0%</span></div>
+          <div class="load-track"><div class="load-fill" id="loadingBar"></div></div>
+        </div>
+        <button class="begin-btn" id="beginBtn" disabled>
+          <span class="begin-label">BEGIN MISSION</span>
+          <span class="begin-arrow">›</span>
+        </button>
+        <div class="intro-foot">
+          <span>APOLLO 11 · JULY 16–24, 1969</span>
+          <span>MISSION CONTROL / GUIDANCE SOURCE: <b>COMANCHE055</b> + <b>LUMINARY099</b></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <noscript>This simulation requires JavaScript and WebGL 2.</noscript>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
