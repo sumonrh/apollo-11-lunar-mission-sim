@@ -648,9 +648,17 @@ function updateBodies(dt) {
     const siteGround = mission.earth.pos.clone().addScaledVector(siteDir, earthR);
     launchComplex.position.copy(siteGround).sub(origin);
     launchComplex.quaternion.copy(surfaceQuatAt(siteDir));
-    launchComplex.visible = mission.phase === 'prelaunch' || mission.phase === 'launch';
+    const craftAlt = mission.primary.pos.distanceTo(mission.earth.pos) - EARTH.radius;
+    const nearPad = (mission.phase === 'prelaunch' || mission.phase === 'launch') && craftAlt < 60000;
+    launchComplex.visible = nearPad;
     if (launchComplex.userData.terrainDisk) {
-      launchComplex.userData.terrainDisk.visible = !liveTilesEnabled;
+      const disk = launchComplex.userData.terrainDisk;
+      const diskFade = mission.phase === 'prelaunch'
+        ? 1
+        : 1 - smoothstep(10000, 36000, craftAlt);
+      disk.visible = nearPad && diskFade > 0.01;
+      disk.material.opacity = diskFade;
+      disk.material.depthWrite = diskFade > 0.95;
     }
   }
 

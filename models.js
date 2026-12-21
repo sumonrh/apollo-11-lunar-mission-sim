@@ -1827,9 +1827,9 @@ export function createLaunchComplex() {
   tctx.stroke();
   // radial alpha fade
   tctx.globalCompositeOperation = 'destination-in';
-  const fade = tctx.createRadialGradient(tw / 2, tw / 2, tw * 0.1, tw / 2, tw / 2, tw * 0.52);
+  const fade = tctx.createRadialGradient(tw / 2, tw / 2, tw * 0.15, tw / 2, tw / 2, tw * 0.49);
   fade.addColorStop(0, 'rgba(0,0,0,1)');
-  fade.addColorStop(0.75, 'rgba(0,0,0,1)');
+  fade.addColorStop(0.78, 'rgba(0,0,0,1)');
   fade.addColorStop(1, 'rgba(0,0,0,0)');
   tctx.fillStyle = fade; tctx.fillRect(0, 0, tw, tw);
   tctx.globalCompositeOperation = 'source-over';
@@ -1837,12 +1837,19 @@ export function createLaunchComplex() {
   terrainTex.colorSpace = THREE.SRGBColorSpace;
   terrainTex.anisotropy = 8;
   const terrain = new THREE.Mesh(
-    new THREE.CircleGeometry(16000, 96),
-    new THREE.MeshStandardMaterial({ map: terrainTex, roughness: 0.98, metalness: 0, transparent: true }),
+    new THREE.CircleGeometry(45000, 96),
+    new THREE.MeshStandardMaterial({
+      map: terrainTex,
+      roughness: 0.98,
+      metalness: 0,
+      transparent: true,
+      alphaTest: 0.02,
+      depthWrite: true,
+    }),
   );
   terrain.rotation.x = -Math.PI / 2;
-  terrain.position.y = 0.5;
-  terrain.renderOrder = -1;
+  terrain.position.y = -4.2;
+  terrain.renderOrder = 0;
   g.userData.terrainDisk = terrain;
   g.add(terrain);
   const concrete = new THREE.MeshStandardMaterial({ color: 0x55564f, roughness: 0.95, metalness: 0.02 });
