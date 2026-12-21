@@ -1,27 +1,23 @@
 // ============================================================================
-// tileGlobe.js — Zero-dependency spherical quadtree satellite tile streamer
+// tileGlobe.js — Full-globe Spherical Quadtree LOD satellite tile streamer
 //
-// Streams high-resolution imagery tiles onto Earth and Moon spheres when the
-// camera zooms in:
-//   • Moon: NASA Moon Trek LRO WAC 303ppd WMTS (equirectangular, zoom 0..8)
-//   • Earth: Esri World Imagery (Web Mercator, zoom 2..13) or Google Maps 2D
+// Streams high-resolution imagery tiles uniformly across the ENTIRE visible
+// globe/frustum with atomic parent-to-4-children promotion (zero holes, zero
+// partial middle-only tile patches):
+//   • Moon: NASA Moon Trek LRO WAC 303ppd WMTS (equirectangular, zoom 1..8)
+//   • Earth: Esri World Imagery (Web Mercator, zoom 2..12) or Google Maps 2D
 //            Satellite Tiles when a user supplies a Google Map Tiles API key.
-//
-// Each tile patch uses exact projection math for its UVs while attaching a
-// second attribute `uvGlobal` so it shares the parent body's lighting, normal
-// map, LOLA displacement, clouds, ocean specular, and atmospheric scattering.
 // ============================================================================
 
 import * as THREE from 'three';
 
 const DEG = Math.PI / 180;
-const MAX_MERCATOR_LAT = 85.05112878;
 
 function clamp(x, a, b) {
   return Math.min(b, Math.max(a, x));
 }
 
-function tileCenterDir(latDeg, lonDeg) {
+function latLonUnit(latDeg, lonDeg) {
   const lat = latDeg * DEG;
   const lon = lonDeg * DEG;
   return new THREE.Vector3(
@@ -31,20 +27,13 @@ function tileCenterDir(latDeg, lonDeg) {
   );
 }
 
-function buildTileGeometry({
-  projection,
-  z,
-  col,
-  row,
-  segments = 12,
-  radius = 1.00018,
-}) {
+function tileBounds(projection, z, col, row) {
   let lonMin;
   let lonMax;
+  let latMin;
+  let latMax;
   let mSouth = 0;
   let mNorth = 0;
-  let latMin = 0;
-  let latMax = 0;
 
   if (projection === 'equirectangular') {
     const cols = 2 << z;
@@ -59,8 +48,56 @@ function buildTileGeometry({
     lonMax = ((col + 1) / n) * 360 - 180;
     mNorth = Math.PI * (1 - (2 * row) / n);
     mSouth = Math.PI * (1 - (2 * (row + 1)) / n);
+    latMax = Math.atan(Math.sinh(mNorth)) / DEG;
+    latMin = Math.atan(Math.sinh(mSouth)) / DEG;
   }
 
+  const latMid = (latMin + latMax) * 0.5;
+  const lonMid = (lonMin + lonMax) * 0.5;
+  const centerL = latLonUnit(latMid, lonMid);
+
+  const samples = [
+    latLonUnit(latMin, lonMin),
+    latLonUnit(latMin, lonMax),
+    latLonUnit(latMax, lonMin),
+    latLonUnit(latMax, lonMax),
+    latLonUnit(latMid, lonMin),
+    latLonUnit(latMid, lonMax),
+    latLonUnit(latMin, lonMid),
+    latLonUnit(latMax, lonMid),
+  ];
+
+  let maxDist = 0;
+  let minDot = 1;
+  for (const p of samples) {
+    const d = centerL.distanceTo(p);
+    if (d > maxDist) maxDist = d;
+    const dot = clamp(centerL.dot(p), -1, 1);
+    if (dot < minDot) minDot = dot;
+  }
+
+  const angRadius = Math.acos(minDot);
+  const arcL = Math.max(
+    (latMax - latMin) * DEG,
+    (lonMax - lonMin) * DEG * Math.max(Math.cos(latMid * DEG), 0.2),
+  );
+
+  return {
+    lonMin, lonMax, latMin, latMax, mSouth, mNorth,
+    centerL,
+    boundR: maxDist + 0.015,
+    angRadius,
+    arcL,
+  };
+}
+
+function buildTileGeometry({
+  projection,
+  bounds,
+  segments = 16,
+  radius = 1.0003,
+}) {
+  const { lonMin, lonMax, latMin, latMax, mSouth, mNorth } = bounds;
   const count = (segments + 1) * (segments + 1);
   const positions = new Float32Array(count * 3);
   const normals = new Float32Array(count * 3);
@@ -133,25 +170,34 @@ export class SphericalTileOverlay {
   constructor({
     mode,
     createMaterial,
-    maxCache = 110,
-    maxConcurrent = 6,
+    maxCache = 260,
+    maxConcurrent = 12,
   }) {
     this.mode = mode; // 'earth' | 'moon'
     this.projection = mode === 'moon' ? 'equirectangular' : 'mercator';
+    this.minZoom = mode === 'moon' ? 1 : 2;
+    this.maxZoom = mode === 'moon' ? 8 : 12;
     this.createMaterial = createMaterial;
     this.maxCache = maxCache;
     this.maxConcurrent = maxConcurrent;
 
     this.group = new THREE.Group();
     this.group.renderOrder = 1;
-    this.tiles = new Map(); // key -> { mesh, mat, geo, tex, status, lastUsed, opacity }
+    this.tiles = new Map(); // key -> node
+    this.boundsCache = new Map();
     this.inFlight = 0;
     this.googleKey = '';
     this.googleSession = null;
     this.googleSessionPromise = null;
     this.activeProvider = mode === 'moon' ? 'NASA LRO TREK' : 'ESRI WORLD';
-    this.activeZoom = 0;
+    this.activeZoom = this.minZoom;
     this.activeCount = 0;
+
+    this._frustum = new THREE.Frustum();
+    this._projScreenMatrix = new THREE.Matrix4();
+    this._tmpSphere = new THREE.Sphere();
+    this._tmpVec = new THREE.Vector3();
+    this._tmpInvQ = new THREE.Quaternion();
   }
 
   setGoogleKey(key) {
@@ -195,6 +241,20 @@ export class SphericalTileOverlay {
     return this.googleSessionPromise;
   }
 
+  _tileKey(z, col, row) {
+    return `${this.mode}:${this.googleKey ? 'g' : 'd'}:${z}/${col}/${row}`;
+  }
+
+  _getBounds(z, col, row) {
+    const k = `${z}/${col}/${row}`;
+    let b = this.boundsCache.get(k);
+    if (!b) {
+      b = tileBounds(this.projection, z, col, row);
+      this.boundsCache.set(k, b);
+    }
+    return b;
+  }
+
   _tileUrl(z, col, row) {
     if (this.mode === 'moon') {
       return `https://trek.nasa.gov/tiles/Moon/EQ/LRO_WAC_Mosaic_Global_303ppd_v02/1.0.0/default/default028mm/${z}/${row}/${col}.jpg`;
@@ -202,90 +262,11 @@ export class SphericalTileOverlay {
     if (this.googleKey && this.googleSession) {
       return `https://tile.googleapis.com/v1/2dtiles/${z}/${col}/${row}?session=${encodeURIComponent(this.googleSession)}&key=${encodeURIComponent(this.googleKey)}`;
     }
-    // Esri World Imagery: {z}/{y}/{x} where y = row, x = col
     return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${row}/${col}`;
   }
 
-  _desiredZoom(altRatio) {
-    // altRatio = (cameraDist - radius) / radius
-    if (this.mode === 'moon') {
-      if (altRatio > 1.0) return 5;
-      if (altRatio > 0.45) return 5;
-      if (altRatio > 0.16) return 6;
-      if (altRatio > 0.045) return 7;
-      return 8;
-    }
-    if (altRatio > 0.55) return 6;
-    if (altRatio > 0.24) return 7;
-    if (altRatio > 0.09) return 8;
-    if (altRatio > 0.035) return 9;
-    if (altRatio > 0.014) return 10;
-    if (altRatio > 0.006) return 11;
-    return 12;
-  }
-
-  _selectVisibleTiles(localCamDir, z, cosHorizon) {
-    const out = [];
-    const subLat = Math.asin(clamp(localCamDir.y, -1, 1)) / DEG;
-    const subLon = -Math.atan2(localCamDir.z, localCamDir.x) / DEG;
-
-    if (this.projection === 'equirectangular') {
-      const cols = 2 << z;
-      const rows = 1 << z;
-      const c0 = Math.floor(((subLon + 180) / 360) * cols);
-      const r0 = clamp(Math.floor(((90 - subLat) / 180) * rows), 0, rows - 1);
-      const span = z <= 2 ? 4 : 3;
-
-      for (let dr = -span; dr <= span; dr++) {
-        const r = r0 + dr;
-        if (r < 0 || r >= rows) continue;
-        const latCenter = 90 - ((r + 0.5) / rows) * 180;
-        const cosScale = Math.max(Math.cos(latCenter * DEG), 0.2);
-        const colSpan = Math.min(cols >> 1, Math.ceil(span / cosScale));
-        for (let dc = -colSpan; dc <= colSpan; dc++) {
-          const c = ((c0 + dc) % cols + cols) % cols;
-          const lonCenter = -180 + ((c + 0.5) / cols) * 360;
-          const dir = tileCenterDir(latCenter, lonCenter);
-          const dot = dir.dot(localCamDir);
-          if (dot < cosHorizon - 0.35) continue;
-          out.push({ z, col: c, row: r, score: dot });
-        }
-      }
-    } else {
-      const n = 1 << z;
-      const clampedLat = clamp(subLat, -MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
-      const latRad = clampedLat * DEG;
-      const c0 = clamp(Math.floor(((subLon + 180) / 360) * n), 0, n - 1);
-      const r0 = clamp(
-        Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n),
-        0,
-        n - 1,
-      );
-      const span = 2;
-      for (let dr = -span; dr <= span; dr++) {
-        const r = r0 + dr;
-        if (r < 0 || r >= n) continue;
-        const mCenter = Math.PI * (1 - (2 * (r + 0.5)) / n);
-        const latCenter = Math.atan(Math.sinh(mCenter)) / DEG;
-        const cosScale = Math.max(Math.cos(latCenter * DEG), 0.25);
-        const colSpan = Math.min(n >> 1, Math.ceil(span / cosScale));
-        for (let dc = -colSpan; dc <= colSpan; dc++) {
-          const c = ((c0 + dc) % n + n) % n;
-          const lonCenter = -180 + ((c + 0.5) / n) * 360;
-          const dir = tileCenterDir(latCenter, lonCenter);
-          const dot = dir.dot(localCamDir);
-          if (dot < cosHorizon - 0.35) continue;
-          out.push({ z, col: c, row: r, score: dot });
-        }
-      }
-    }
-
-    out.sort((a, b) => b.score - a.score);
-    return out.slice(0, 24);
-  }
-
-  _requestTile({ z, col, row }, now) {
-    const key = `${this.mode}:${this.googleKey ? 'g' : 'd'}:${z}/${col}/${row}`;
+  _startLoad(z, col, row, bounds, now) {
+    const key = this._tileKey(z, col, row);
     const existing = this.tiles.get(key);
     if (existing) {
       existing.lastUsed = now;
@@ -297,9 +278,12 @@ export class SphericalTileOverlay {
     const entry = {
       key,
       z,
+      col,
+      row,
+      bounds,
       status: 'loading',
       lastUsed: now,
-      opacity: 0,
+      opacity: z === this.minZoom ? 0 : 1,
       mesh: null,
       mat: null,
       geo: null,
@@ -322,21 +306,23 @@ export class SphericalTileOverlay {
 
       const geo = buildTileGeometry({
         projection: this.projection,
-        z,
-        col,
-        row,
-        segments: z <= 4 ? 20 : 16,
-        radius: this.mode === 'moon' ? 1.00065 : 1.00035,
+        bounds,
+        segments: z <= 3 ? 20 : 16,
+        radius: this.mode === 'moon' ? 1.0002 : 1.000001,
       });
       const mat = this.createMaterial(tex);
       mat.transparent = true;
       mat.depthWrite = false;
       mat.polygonOffset = true;
-      mat.polygonOffsetFactor = -4;
-      mat.polygonOffsetUnits = -4;
+      mat.polygonOffsetFactor = -2;
+      mat.polygonOffsetUnits = -2;
+      if (mat.uniforms?.uTileOpacity) {
+        mat.uniforms.uTileOpacity.value = entry.opacity;
+      }
 
       const mesh = new THREE.Mesh(geo, mat);
       mesh.frustumCulled = false;
+      mesh.visible = false;
       mesh.renderOrder = 1;
       this.group.add(mesh);
 
@@ -354,13 +340,16 @@ export class SphericalTileOverlay {
     return entry;
   }
 
-  _evictIfNeeded() {
+  _evictIfNeeded(visibleSet) {
     if (this.tiles.size <= this.maxCache) return;
-    const entries = [...this.tiles.values()]
-      .filter((e) => !e.mesh || !e.mesh.visible)
-      .sort((a, b) => a.lastUsed - b.lastUsed);
-    while (this.tiles.size > this.maxCache && entries.length > 0) {
-      const victim = entries.shift();
+    const candidates = [];
+    for (const entry of this.tiles.values()) {
+      if (visibleSet.has(entry.key) || entry.z === this.minZoom || entry.status === 'loading') continue;
+      candidates.push(entry);
+    }
+    candidates.sort((a, b) => a.lastUsed - b.lastUsed);
+    while (this.tiles.size > this.maxCache && candidates.length > 0) {
+      const victim = candidates.shift();
       this._disposeEntry(victim);
       this.tiles.delete(victim.key);
     }
@@ -381,6 +370,18 @@ export class SphericalTileOverlay {
     this.activeCount = 0;
   }
 
+  _isVisible(bounds, camDirL, horizonAngle, bodyGroup, radius) {
+    // 1. Horizon / hemisphere visibility test
+    const maxAngle = Math.min(Math.PI, horizonAngle + bounds.angRadius + 0.12);
+    if (bounds.centerL.dot(camDirL) < Math.cos(maxAngle)) return false;
+
+    // 2. Camera frustum test in world space
+    this._tmpVec.copy(bounds.centerL).multiplyScalar(radius).applyQuaternion(bodyGroup.quaternion).add(bodyGroup.position);
+    this._tmpSphere.center.copy(this._tmpVec);
+    this._tmpSphere.radius = bounds.boundR * radius;
+    return this._frustum.intersectsSphere(this._tmpSphere);
+  }
+
   update({
     enabled,
     camera,
@@ -394,10 +395,10 @@ export class SphericalTileOverlay {
       return;
     }
 
-    const camDist = camera.position.distanceTo(bodyGroup.position);
+    const camVec = camera.position.clone().sub(bodyGroup.position);
+    const camDist = camVec.length();
     const altRatio = (camDist - radius) / Math.max(radius, 1);
-    const maxAltRatio = this.mode === 'moon' ? 1.35 : 0.9;
-    if (altRatio > maxAltRatio || altRatio < -0.2) {
+    if (altRatio > 18.0 || altRatio < -0.25) {
       this.group.visible = false;
       this.activeCount = 0;
       return;
@@ -410,47 +411,122 @@ export class SphericalTileOverlay {
     this.group.visible = true;
     const now = performance.now();
 
-    // Camera direction in body-local space
-    const camVec = camera.position.clone().sub(bodyGroup.position);
-    const invQ = bodyGroup.quaternion.clone().invert();
-    const localCamDir = camVec.applyQuaternion(invQ).normalize();
-    const cosHorizon = radius / Math.max(camDist, radius * 1.001);
+    // Update camera frustum (matrices are already updated by OrbitControls/renderer, ensure fresh)
+    camera.updateMatrixWorld();
+    this._projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this._frustum.setFromProjectionMatrix(this._projScreenMatrix);
 
-    const z = this._desiredZoom(altRatio);
-    this.activeZoom = z;
-    const wanted = this._selectVisibleTiles(localCamDir, z, cosHorizon);
-    const wantedKeys = new Set();
+    // Camera position in body-local unit-sphere coordinates
+    this._tmpInvQ.copy(bodyGroup.quaternion).invert();
+    const camPosL = camVec.clone().applyQuaternion(this._tmpInvQ).divideScalar(Math.max(radius, 1));
+    const camDistL = camPosL.length();
+    const camDirL = camPosL.clone().divideScalar(Math.max(camDistL, 1e-6));
+    const cosHorizon = 1.0 / Math.max(camDistL, 1.0001);
+    const horizonAngle = Math.acos(clamp(cosHorizon, -1, 1));
 
-    const fadeOuter = Math.max(-0.2, cosHorizon - 0.15);
-    const fadeInner = Math.min(0.96, fadeOuter + 0.28);
+    const viewportH = typeof window !== 'undefined' ? (window.innerHeight || 900) : 900;
+    const fovFactor = viewportH / (2 * Math.tan((camera.fov * DEG) * 0.5));
+    const splitPxThreshold = 310;
+    const maxLeaves = 72;
 
+    const toRender = new Set();
+    const toLoad = [];
+    let leafCount = 0;
+    let maxRenderedZ = this.minZoom;
+
+    const visit = (z, col, row) => {
+      const bounds = this._getBounds(z, col, row);
+      if (!this._isVisible(bounds, camDirL, horizonAngle, bodyGroup, radius)) return;
+
+      const key = this._tileKey(z, col, row);
+      const entry = this.tiles.get(key);
+      if (entry) entry.lastUsed = now;
+
+      const distToTile = Math.max(0.0005, camPosL.distanceTo(bounds.centerL) - bounds.boundR);
+      const projectedPx = (bounds.arcL / distToTile) * fovFactor;
+      const wantsSplit = z < this.maxZoom && projectedPx > splitPxThreshold && leafCount < maxLeaves;
+
+      if (!entry) {
+        toLoad.push({ z, col, row, bounds, priority: z * 100 - bounds.centerL.dot(camDirL) * 10 });
+        return;
+      }
+
+      if (entry.status !== 'ready') {
+        return;
+      }
+
+      if (wantsSplit) {
+        const cz = z + 1;
+        const children = [
+          [cz, col * 2, row * 2],
+          [cz, col * 2 + 1, row * 2],
+          [cz, col * 2, row * 2 + 1],
+          [cz, col * 2 + 1, row * 2 + 1],
+        ];
+        const visibleChildren = [];
+        let allVisibleReady = true;
+        for (const [cZ, cCol, cRow] of children) {
+          const cb = this._getBounds(cZ, cCol, cRow);
+          if (!this._isVisible(cb, camDirL, horizonAngle, bodyGroup, radius)) continue;
+          visibleChildren.push([cZ, cCol, cRow, cb]);
+          const ck = this._tileKey(cZ, cCol, cRow);
+          const ce = this.tiles.get(ck);
+          if (ce) ce.lastUsed = now;
+          if (!ce || ce.status !== 'ready') {
+            allVisibleReady = false;
+            if (!ce) {
+              toLoad.push({ z: cZ, col: cCol, row: cRow, bounds: cb, priority: cZ * 100 - cb.centerL.dot(camDirL) * 10 });
+            }
+          }
+        }
+
+        if (visibleChildren.length > 0 && allVisibleReady) {
+          for (const [cZ, cCol, cRow] of visibleChildren) {
+            visit(cZ, cCol, cRow);
+          }
+          return;
+        }
+      }
+
+      // Render this tile as a leaf (or seamless parent fallback while children load)
+      toRender.add(key);
+      leafCount++;
+      if (z > maxRenderedZ) maxRenderedZ = z;
+    };
+
+    const rootCols = this.projection === 'equirectangular' ? (2 << this.minZoom) : (1 << this.minZoom);
+    const rootRows = 1 << this.minZoom;
+    for (let r = 0; r < rootRows; r++) {
+      for (let c = 0; c < rootCols; c++) {
+        visit(this.minZoom, c, r);
+      }
+    }
+
+    // Request needed tiles prioritized by lowest zoom first, then closest to camera center
+    toLoad.sort((a, b) => a.priority - b.priority);
+    for (const req of toLoad) {
+      if (this.inFlight >= this.maxConcurrent) break;
+      this._startLoad(req.z, req.col, req.row, req.bounds, now);
+    }
+
+    // Apply visibility and smooth fade-in
     let visibleCount = 0;
-    for (const spec of wanted) {
-      const key = `${this.mode}:${this.googleKey ? 'g' : 'd'}:${spec.z}/${spec.col}/${spec.row}`;
-      wantedKeys.add(key);
-      const entry = this._requestTile(spec, now);
-      if (entry && entry.status === 'ready' && entry.mesh) {
+    for (const [key, entry] of this.tiles.entries()) {
+      if (!entry.mesh) continue;
+      if (toRender.has(key)) {
         entry.mesh.visible = true;
         entry.opacity = Math.min(1, entry.opacity + dt * 5.0);
         if (entry.mat.uniforms?.uTileOpacity) {
           entry.mat.uniforms.uTileOpacity.value = entry.opacity;
         }
-        if (entry.mat.uniforms?.uCamDirLocal) {
-          entry.mat.uniforms.uCamDirLocal.value.copy(localCamDir);
-          entry.mat.uniforms.uFadeInner.value = fadeInner;
-          entry.mat.uniforms.uFadeOuter.value = fadeOuter;
-        }
         visibleCount++;
-      }
-    }
-
-    for (const [key, entry] of this.tiles.entries()) {
-      if (!wantedKeys.has(key) && entry.mesh) {
+      } else {
         entry.mesh.visible = false;
       }
     }
 
+    this.activeZoom = maxRenderedZ;
     this.activeCount = visibleCount;
-    this._evictIfNeeded();
+    this._evictIfNeeded(toRender);
   }
 }

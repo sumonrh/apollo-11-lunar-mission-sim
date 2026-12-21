@@ -684,15 +684,15 @@ export class EarthView {
           float cloudShadow = texture2D(cloudMap, vec2(cuv.x + shadowOff.x, clamp(cuv.y + shadowOff.y, 0.0, 1.0))).r;
           dayCol *= 1.0 - cloudShadow * 0.26 * day;
 
-          // Ocean specular glint
-          float ocean = texture2D(specMap, vUvGlobal).r;
+          // Ocean specular glint (smoothed mask avoids WebP block artifacts)
+          float ocean = smoothstep(0.18, 0.82, texture2D(specMap, vUvGlobal).r);
           vec3 H = normalize(sunDir + V);
-          float spec = pow(max(dot(N, H), 0.0), 85.0) * ocean * day * (1.0 - cloud * 0.75);
+          float spec = pow(max(dot(N, H), 0.0), 60.0) * ocean * day * (1.0 - cloud * 0.75);
 
           // City lights on dark side (attenuated by thick clouds)
           vec3 city = nightCol * vec3(1.0, 0.72, 0.36) * 1.45 * (1.0 - cloud * 0.65);
 
-          vec3 litDay = dayCol * (0.04 + 1.12 * diffuse) + vec3(0.65, 0.78, 0.92) * spec * 0.75;
+          vec3 litDay = dayCol * (0.04 + 1.12 * diffuse) + vec3(0.65, 0.78, 0.92) * spec * 0.68;
           vec3 base = mix(city, litDay, day);
 
           // Clouds lit by sun only
@@ -706,8 +706,7 @@ export class EarthView {
           float fres = pow(1.0 - max(dot(Ngeom, V), 0.0), 3.4);
           base += vec3(0.18, 0.46, 0.95) * fres * (0.04 + 0.72 * day);
 
-          ${isTile ? 'float edgeAlpha = smoothstep(uFadeOuter, uFadeInner, dot(Nloc, uCamDirLocal));' : ''}
-          gl_FragColor = vec4(base, ${isTile ? 'uTileOpacity * edgeAlpha' : '1.0'});
+          gl_FragColor = vec4(base, ${isTile ? 'uTileOpacity' : '1.0'});
           #include <logdepthbuf_fragment>
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -720,20 +719,21 @@ export class EarthView {
     this.mesh.renderOrder = 0;
     this.group.add(this.mesh);
 
-    // Sunlit-modulated Rayleigh atmosphere limb halo
+    // Physically smooth Rayleigh atmosphere limb & launch sky dome
     this.atmoMat = new THREE.ShaderMaterial({
       uniforms: {
         sunDir: this.sharedUniforms.sunDir,
+        uCamPosL: { value: new THREE.Vector3(0, 0, 3) },
       },
       vertexShader: `
         #include <common>
         #include <logdepthbuf_pars_vertex>
+        varying vec3 vPosL;
         varying vec3 vNW;
-        varying vec3 vPW;
         void main(){
+          vPosL = position;
           vNW = normalize(mat3(modelMatrix) * normal);
           vec4 w = modelMatrix * vec4(position, 1.0);
-          vPW = w.xyz;
           gl_Position = projectionMatrix * viewMatrix * w;
           #include <logdepthbuf_vertex>
         }
@@ -741,19 +741,34 @@ export class EarthView {
       fragmentShader: `
         #include <logdepthbuf_pars_fragment>
         uniform vec3 sunDir;
+        uniform vec3 uCamPosL;
+        varying vec3 vPosL;
         varying vec3 vNW;
-        varying vec3 vPW;
         void main(){
+          vec3 rayDir = normalize(vPosL - uCamPosL);
+          float camR = length(uCamPosL);
+          float tClosest = max(0.0, -dot(uCamPosL, rayDir));
+          vec3 pClosest = uCamPosL + rayDir * tClosest;
+          float rClosest = length(pClosest);
+          float hNorm = clamp((rClosest - 1.0) / 0.036, 0.0, 1.0);
+          // Smooth exponential falloff reaching exact 0 at outer shell (r = 1.036)
+          float outerDensity = exp(-5.2 * hNorm) * (1.0 - smoothstep(0.72, 1.0, hNorm));
+          // When camera is inside the atmosphere, blend smoothly by upward elevation angle
+          float sinElev = max(0.0, dot(uCamPosL / max(camR, 1e-5), rayDir));
+          float innerDensity = exp(-5.5 * sinElev) * (1.0 - smoothstep(0.55, 0.95, sinElev));
+          float density = mix(innerDensity, outerDensity, smoothstep(1.012, 1.042, camR));
+
           vec3 N = normalize(vNW);
-          vec3 V = normalize(cameraPosition - vPW);
-          float rim = pow(1.0 - abs(dot(N, V)), 3.2);
           float ndl = dot(N, sunDir);
           float sunlit = smoothstep(-0.22, 0.35, ndl);
           float sunset = exp(-pow((ndl + 0.02) / 0.16, 2.0));
           vec3 dayGlow = vec3(0.22, 0.54, 1.0);
           vec3 duskGlow = vec3(0.95, 0.42, 0.16);
           vec3 col = mix(dayGlow, duskGlow, sunset * 0.45);
-          gl_FragColor = vec4(col, rim * 0.78 * (0.03 + 0.97 * sunlit));
+
+          float insideScale = mix(0.68, 0.85, smoothstep(1.0, 1.05, camR));
+          float alpha = density * insideScale * (0.03 + 0.97 * sunlit);
+          gl_FragColor = vec4(col, alpha);
           #include <logdepthbuf_fragment>
         }
       `,
@@ -762,11 +777,11 @@ export class EarthView {
       depthWrite: false,
       side: THREE.BackSide,
     });
-    this.atmo = new THREE.Mesh(new THREE.SphereGeometry(1.028, 96, 64), this.atmoMat);
+    this.atmo = new THREE.Mesh(new THREE.SphereGeometry(1.036, 96, 64), this.atmoMat);
     this.atmo.renderOrder = 3;
     this.group.add(this.atmo);
 
-    // Elevated 3D cloud shell modulated by sunDir (night-side clouds stay dark)
+    // Elevated 3D cloud shell modulated by sunDir (fades out at low launch altitudes)
     if (textures.clouds) {
       const cloudTex = textures.clouds.clone();
       cloudTex.needsUpdate = true;
@@ -774,6 +789,7 @@ export class EarthView {
         uniforms: {
           cloudMap: { value: cloudTex },
           sunDir: this.sharedUniforms.sunDir,
+          uCloudFade: { value: 1.0 },
         },
         vertexShader: `
           #include <common>
@@ -791,13 +807,14 @@ export class EarthView {
           #include <logdepthbuf_pars_fragment>
           uniform sampler2D cloudMap;
           uniform vec3 sunDir;
+          uniform float uCloudFade;
           varying vec2 vUv;
           varying vec3 vNW;
           void main(){
             float c = texture2D(cloudMap, vUv).r;
             float ndl = dot(normalize(vNW), sunDir);
             float day = smoothstep(-0.12, 0.25, ndl);
-            gl_FragColor = vec4(0.82, 0.90, 1.0, c * 0.22 * day);
+            gl_FragColor = vec4(0.82, 0.90, 1.0, c * 0.22 * day * uCloudFade);
             #include <logdepthbuf_fragment>
           }
         `,
@@ -830,6 +847,15 @@ export class EarthView {
     this.sharedUniforms.time.value = met;
     if (this.cloudMesh) this.cloudMesh.rotation.y = (met / 2000000) % (Math.PI * 2);
     if (opts.camera) {
+      const camVec = opts.camera.position.clone().sub(this.group.position);
+      const invQ = this.group.quaternion.clone().invert();
+      const camPosL = camVec.applyQuaternion(invQ).divideScalar(Math.max(radius, 1));
+      this.atmoMat.uniforms.uCamPosL.value.copy(camPosL);
+      if (this.cloudMat) {
+        const camR = camPosL.length();
+        const t = Math.max(0, Math.min(1, (camR - 1.006) / 0.016));
+        this.cloudMat.uniforms.uCloudFade.value = t * t * (3 - 2 * t);
+      }
       this.tileOverlay.update({
         enabled: opts.liveTiles !== false,
         camera: opts.camera,
@@ -1093,12 +1119,11 @@ export class MoonView {
           float shadow = smoothstep(-0.03, 0.04, ndlGeom);
           float illum = mix(ndl, ls * 0.72, 0.55) * shadow;
 
-          vec3 albedo = texture2D(albedoMap, vUv).rgb${isTile ? ' * vec3(0.84, 0.83, 0.80)' : ''};
+          vec3 albedo = texture2D(albedoMap, vUv).rgb${isTile ? ' * vec3(0.92, 0.91, 0.89)' : ''};
           float earthshine = max(dot(N, earthDir), 0.0) * 0.035;
           vec3 col = albedo * (0.008 + 1.25 * illum) + albedo * vec3(0.55, 0.72, 1.0) * earthshine;
 
-          ${isTile ? 'float edgeAlpha = smoothstep(uFadeOuter, uFadeInner, dot(Nloc, uCamDirLocal));' : ''}
-          gl_FragColor = vec4(col, ${isTile ? 'uTileOpacity * edgeAlpha' : '1.0'});
+          gl_FragColor = vec4(col, ${isTile ? 'uTileOpacity' : '1.0'});
           #include <logdepthbuf_fragment>
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
