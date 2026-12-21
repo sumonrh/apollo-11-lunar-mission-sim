@@ -711,33 +711,43 @@ function updateOrbits() {
   const earth = mission.earth;
   const moon = mission.moon;
   const sun = mission.sun;
+  const closeLaunchView = (mission.phase === 'prelaunch' || mission.phase === 'launch') && focus === 'craft';
 
-  const earthRel = earth.pos.clone().sub(sun.pos);
-  const earthVelRel = earth.vel.clone().sub(sun.vel);
-  const earthOrbit = sampleConicPoints(V3(), earthRel, earthVelRel, SUN.mu, 320)
-    .map((p) => p.add(sun.pos).sub(origin));
-  setLine(earthOrbitLine, earthOrbit);
+  earthOrbitLine.visible = !closeLaunchView;
+  moonOrbitLine.visible = !closeLaunchView;
+  if (!closeLaunchView) {
+    const earthRel = earth.pos.clone().sub(sun.pos);
+    const earthVelRel = earth.vel.clone().sub(sun.vel);
+    const earthOrbit = sampleConicPoints(V3(), earthRel, earthVelRel, SUN.mu, 320)
+      .map((p) => p.add(sun.pos).sub(origin));
+    setLine(earthOrbitLine, earthOrbit);
 
-  const moonRel = moon.pos.clone().sub(earth.pos);
-  const moonVelRel = moon.vel.clone().sub(earth.vel);
-  const moonOrbit = sampleConicPoints(V3(), moonRel, moonVelRel, EARTH.mu + MOON.mu, 260)
-    .map((p) => p.add(earth.pos).sub(origin));
-  setLine(moonOrbitLine, moonOrbit);
+    const moonRel = moon.pos.clone().sub(earth.pos);
+    const moonVelRel = moon.vel.clone().sub(earth.vel);
+    const moonOrbit = sampleConicPoints(V3(), moonRel, moonVelRel, EARTH.mu + MOON.mu, 260)
+      .map((p) => p.add(earth.pos).sub(origin));
+    setLine(moonOrbitLine, moonOrbit);
+  }
 
-  const craft = mission.primary;
-  let primary = mission.earth;
-  let mu = EARTH.mu;
-  const dMoon = craft.pos.distanceTo(moon.pos);
-  const dEarth = craft.pos.distanceTo(earth.pos);
-  if (dMoon < 5.5e7 && dMoon < dEarth * 0.4) { primary = moon; mu = MOON.mu; }
-  const rel = craft.pos.clone().sub(primary.pos);
-  const relV = craft.vel.clone().sub(primary.vel);
-  const shipPts = sampleConicPoints(V3(), rel, relV, mu, 280)
-    .map((p) => {
-      const abs = p.add(primary.pos);
-      return craftLift(abs).sub(origin);
-    });
-  setLine(shipOrbitLine, shipPts);
+  if (mission.phase === 'prelaunch' || mission.phase === 'launch') {
+    shipOrbitLine.visible = false;
+  } else {
+    shipOrbitLine.visible = true;
+    const craft = mission.primary;
+    let primary = mission.earth;
+    let mu = EARTH.mu;
+    const dMoon = craft.pos.distanceTo(moon.pos);
+    const dEarth = craft.pos.distanceTo(earth.pos);
+    if (dMoon < 5.5e7 && dMoon < dEarth * 0.4) { primary = moon; mu = MOON.mu; }
+    const rel = craft.pos.clone().sub(primary.pos);
+    const relV = craft.vel.clone().sub(primary.vel);
+    const shipPts = sampleConicPoints(V3(), rel, relV, mu, 280)
+      .map((p) => {
+        const abs = p.add(primary.pos);
+        return craftLift(abs).sub(origin);
+      });
+    setLine(shipOrbitLine, shipPts);
+  }
 
   if (mission.lmMode === 'free' || mission.phase === 'descent' || mission.phase === 'rendezvous') {
     const lmRel = mission.lm.pos.clone().sub(moon.pos);
@@ -754,7 +764,10 @@ function updateOrbits() {
 }
 
 function updateTrail() {
-  if (mission.phase === 'prelaunch') { trailLine.visible = false; return; }
+  if (mission.phase === 'prelaunch' || (mission.phase === 'launch' && focus === 'craft')) {
+    trailLine.visible = false;
+    return;
+  }
   trailLine.visible = true;
   const pts = trail.map((p) => craftLift(p).sub(origin));
   if (pts.length === 0) { trailLine.visible = false; return; }
