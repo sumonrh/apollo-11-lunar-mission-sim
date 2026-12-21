@@ -634,12 +634,15 @@ function updateBodies(dt) {
   fillLight.target.position.copy(controls.target);
   fillLight.target.updateMatrixWorld();
 
-  // Earth launch pad marker
+  // Earth launch pad marker (only visible from high orbital / globe view, never during launch)
   if (earthPad) {
     const local = CAPE_LOCAL.clone();
     earthPad.position.copy(local).multiplyScalar(1.0015);
     earthPad.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), local);
-    earthPad.visible = !launchComplex || !launchComplex.visible;
+    const earthCamDist = camera.position.distanceTo(earthView.group.position);
+    earthPad.visible = mission.phase !== 'prelaunch'
+      && mission.phase !== 'launch'
+      && earthCamDist > earthR * 1.8;
   }
 
   // launch complex on the ground at the launch site
