@@ -1,6 +1,6 @@
 {
   "hosting": {
-    "site": "lunar-mission-sim-57382",
+    "site": "lunar-mission-sim",
     "public": "dist-hosting",
     "ignore": [
       "firebase.json",
