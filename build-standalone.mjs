@@ -50,17 +50,19 @@ const bundle = result.outputFiles[0].text
 const css = (await read('styles.css')).toString('utf8');
 let html = (await read('index-modular.html')).toString('utf8');
 
-if (!html.includes('<link rel="stylesheet" href="./styles.css">')) {
+const cssLinkRe = /<link rel="stylesheet" href="\.\/styles\.css(?:\?[^"]*)?">/;
+const mainScriptRe = /<script type="module" src="\.\/main\.js(?:\?[^"]*)?"><\/script>/;
+if (!cssLinkRe.test(html)) {
   throw new Error('Stylesheet link not found in index-modular.html');
 }
-if (!html.includes('<script type="module" src="./main.js"></script>')) {
+if (!mainScriptRe.test(html)) {
   throw new Error('Module entry not found in index-modular.html');
 }
 
 // Functional replacers: the bundled JS contains "$&" and other replacement
 // tokens that String.replace would otherwise expand into the matched HTML.
 html = html.replace(
-  '<link rel="stylesheet" href="./styles.css">',
+  cssLinkRe,
   () => `<style>\n${css}\n</style>`,
 );
 
@@ -74,7 +76,7 @@ const loader = `<script>window.__APOLLO_STANDALONE_TEXTURES__=${textureJson};</s
 const app = `<script>${bundle}</script>`;
 
 html = html.replace(
-  '<script type="module" src="./main.js"></script>',
+  mainScriptRe,
   () => `${loader}\n  ${app}`,
 );
 

@@ -426,86 +426,125 @@ export class SphericalTileOverlay {
 
     const viewportH = typeof window !== 'undefined' ? (window.innerHeight || 900) : 900;
     const fovFactor = viewportH / (2 * Math.tan((camera.fov * DEG) * 0.5));
-    const splitPxThreshold = 310;
-    const maxLeaves = 72;
+    const splitPxThreshold = 290;
+    const maxLeaves = 96;
 
     const toRender = new Set();
     const toLoad = [];
-    let leafCount = 0;
     let maxRenderedZ = this.minZoom;
 
-    const visit = (z, col, row) => {
-      const bounds = this._getBounds(z, col, row);
-      if (!this._isVisible(bounds, camDirL, horizonAngle, bodyGroup, radius)) return;
-
-      const key = this._tileKey(z, col, row);
-      const entry = this.tiles.get(key);
-      if (entry) entry.lastUsed = now;
-
+    const makeLeaf = (z, col, row, bounds) => {
       const distToTile = Math.max(0.0005, camPosL.distanceTo(bounds.centerL) - bounds.boundR);
       const projectedPx = (bounds.arcL / distToTile) * fovFactor;
-      const wantsSplit = z < this.maxZoom && projectedPx > splitPxThreshold && leafCount < maxLeaves;
-
-      if (!entry) {
-        toLoad.push({ z, col, row, bounds, priority: z * 100 - bounds.centerL.dot(camDirL) * 10 });
-        return;
-      }
-
-      if (entry.status !== 'ready') {
-        return;
-      }
-
-      if (wantsSplit) {
-        const cz = z + 1;
-        const children = [
-          [cz, col * 2, row * 2],
-          [cz, col * 2 + 1, row * 2],
-          [cz, col * 2, row * 2 + 1],
-          [cz, col * 2 + 1, row * 2 + 1],
-        ];
-        const visibleChildren = [];
-        let allVisibleReady = true;
-        for (const [cZ, cCol, cRow] of children) {
-          const cb = this._getBounds(cZ, cCol, cRow);
-          if (!this._isVisible(cb, camDirL, horizonAngle, bodyGroup, radius)) continue;
-          visibleChildren.push([cZ, cCol, cRow, cb]);
-          const ck = this._tileKey(cZ, cCol, cRow);
-          const ce = this.tiles.get(ck);
-          if (ce) ce.lastUsed = now;
-          if (!ce || ce.status !== 'ready') {
-            allVisibleReady = false;
-            if (!ce) {
-              toLoad.push({ z: cZ, col: cCol, row: cRow, bounds: cb, priority: cZ * 100 - cb.centerL.dot(camDirL) * 10 });
-            }
-          }
-        }
-
-        if (visibleChildren.length > 0 && allVisibleReady) {
-          for (const [cZ, cCol, cRow] of visibleChildren) {
-            visit(cZ, cCol, cRow);
-          }
-          return;
-        }
-      }
-
-      // Render this tile as a leaf (or seamless parent fallback while children load)
-      toRender.add(key);
-      leafCount++;
-      if (z > maxRenderedZ) maxRenderedZ = z;
+      return { z, col, row, bounds, projectedPx, held: false };
     };
 
+    // Seed breadth-first frontier with all visible root tiles (full-globe coverage)
+    const leaves = [];
     const rootCols = this.projection === 'equirectangular' ? (2 << this.minZoom) : (1 << this.minZoom);
     const rootRows = 1 << this.minZoom;
     for (let r = 0; r < rootRows; r++) {
       for (let c = 0; c < rootCols; c++) {
-        visit(this.minZoom, c, r);
+        const bounds = this._getBounds(this.minZoom, c, r);
+        if (!this._isVisible(bounds, camDirL, horizonAngle, bodyGroup, radius)) continue;
+        leaves.push(makeLeaf(this.minZoom, c, r, bounds));
       }
     }
 
-    // Request needed tiles prioritized by lowest zoom first, then closest to camera center
+    // Balanced breadth-first subdivision: always split the largest screen-space tile first
+    // so every region of the viewport refines uniformly without quadrant starvation.
+    while (leaves.length < maxLeaves) {
+      let bestIdx = -1;
+      let bestPx = splitPxThreshold;
+      for (let i = 0; i < leaves.length; i++) {
+        const lf = leaves[i];
+        if (lf.held || lf.z >= this.maxZoom) continue;
+        if (lf.projectedPx > bestPx) {
+          bestPx = lf.projectedPx;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+
+      const lf = leaves[bestIdx];
+      const key = this._tileKey(lf.z, lf.col, lf.row);
+      const entry = this.tiles.get(key);
+      if (entry) entry.lastUsed = now;
+
+      if (!entry) {
+        toLoad.push({
+          z: lf.z, col: lf.col, row: lf.row, bounds: lf.bounds,
+          priority: lf.z * 1000 - lf.projectedPx,
+        });
+        lf.held = true;
+        continue;
+      }
+      if (entry.status !== 'ready') {
+        lf.held = true;
+        continue;
+      }
+
+      const cz = lf.z + 1;
+      const childCoords = [
+        [cz, lf.col * 2, lf.row * 2],
+        [cz, lf.col * 2 + 1, lf.row * 2],
+        [cz, lf.col * 2, lf.row * 2 + 1],
+        [cz, lf.col * 2 + 1, lf.row * 2 + 1],
+      ];
+      const visibleChildren = [];
+      let allVisibleReady = true;
+      for (const [cZ, cCol, cRow] of childCoords) {
+        const cb = this._getBounds(cZ, cCol, cRow);
+        if (!this._isVisible(cb, camDirL, horizonAngle, bodyGroup, radius)) continue;
+        const childLeaf = makeLeaf(cZ, cCol, cRow, cb);
+        visibleChildren.push(childLeaf);
+        const ck = this._tileKey(cZ, cCol, cRow);
+        const ce = this.tiles.get(ck);
+        if (ce) ce.lastUsed = now;
+        if (!ce || ce.status !== 'ready') {
+          allVisibleReady = false;
+          if (!ce) {
+            toLoad.push({
+              z: cZ, col: cCol, row: cRow, bounds: cb,
+              priority: cZ * 1000 - childLeaf.projectedPx,
+            });
+          }
+        }
+      }
+
+      if (visibleChildren.length > 0 && allVisibleReady && leaves.length - 1 + visibleChildren.length <= maxLeaves) {
+        leaves.splice(bestIdx, 1, ...visibleChildren);
+      } else {
+        lf.held = true;
+      }
+    }
+
+    // Collect final leaves to render (and queue any unloaded leaf roots)
+    for (const lf of leaves) {
+      const key = this._tileKey(lf.z, lf.col, lf.row);
+      const entry = this.tiles.get(key);
+      if (entry) {
+        entry.lastUsed = now;
+        if (entry.status === 'ready') {
+          toRender.add(key);
+          if (lf.z > maxRenderedZ) maxRenderedZ = lf.z;
+        }
+      } else {
+        toLoad.push({
+          z: lf.z, col: lf.col, row: lf.row, bounds: lf.bounds,
+          priority: lf.z * 1000 - lf.projectedPx,
+        });
+      }
+    }
+
+    // Request needed tiles prioritized by lowest zoom first, then largest projected size
+    const queuedKeys = new Set();
     toLoad.sort((a, b) => a.priority - b.priority);
     for (const req of toLoad) {
       if (this.inFlight >= this.maxConcurrent) break;
+      const qk = this._tileKey(req.z, req.col, req.row);
+      if (queuedKeys.has(qk)) continue;
+      queuedKeys.add(qk);
       this._startLoad(req.z, req.col, req.row, req.bounds, now);
     }
 

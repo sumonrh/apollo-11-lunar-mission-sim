@@ -1119,7 +1119,7 @@ export class MoonView {
           float shadow = smoothstep(-0.03, 0.04, ndlGeom);
           float illum = mix(ndl, ls * 0.72, 0.55) * shadow;
 
-          vec3 albedo = texture2D(albedoMap, vUv).rgb${isTile ? ' * vec3(0.92, 0.91, 0.89)' : ''};
+          vec3 albedo = texture2D(albedoMap, vUv).rgb${isTile ? ' * vec3(1.06, 1.05, 1.03)' : ''};
           float earthshine = max(dot(N, earthDir), 0.0) * 0.035;
           vec3 col = albedo * (0.008 + 1.25 * illum) + albedo * vec3(0.55, 0.72, 1.0) * earthshine;
 
