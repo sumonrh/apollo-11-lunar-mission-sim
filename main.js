@@ -56,6 +56,7 @@ let reentryFx2;
 let origin = V3();
 let focus = 'craft';
 let focusCenter = 0;
+let stageCamDistTarget = null;
 let focusUp = Y_AXIS.clone();
 let visualTarget = 0;
 let visualBlend = 0;
@@ -322,6 +323,7 @@ function setFocus(id, { distance = null, force = false } = {}) {
   controls.maxDistance = (id === 'earth' || id === 'moon') ? 1.5e13 : 2.0e11;
   controls.update();
   focusCenter = centerY;
+  stageCamDistTarget = null;
   if (changed) {
     const flash = document.getElementById('viewport');
     if (flash) {
@@ -357,15 +359,30 @@ function getFocusModelQuat(id) {
   return null;
 }
 
-function updateFocusTarget() {
+function updateFocusTarget(dt = 0) {
   if (!camera || !controls) return;
-  const centerY = focusModelCenterY(focus);
+  const targetCenterY = focusModelCenterY(focus);
+  if (dt > 0) {
+    focusCenter += (targetCenterY - focusCenter) * Math.min(1, dt * 4.5);
+  } else {
+    focusCenter = targetCenterY;
+  }
   const up = getFocusModelUp(focus);
-  const newTarget = up.clone().multiplyScalar(centerY);
+  const newTarget = up.clone().multiplyScalar(focusCenter);
   const delta = newTarget.clone().sub(controls.target);
   if (delta.lengthSq() > 1e-10) {
     camera.position.add(delta);
     controls.target.copy(newTarget);
+  }
+  if (stageCamDistTarget != null && dt > 0 && autoDirector && focus === 'craft') {
+    const offset = camera.position.clone().sub(controls.target);
+    const curDist = offset.length();
+    if (curDist > 1e-3) {
+      const nextDist = curDist + (stageCamDistTarget - curDist) * Math.min(1, dt * 2.5);
+      offset.multiplyScalar(nextDist / curDist);
+      camera.position.copy(controls.target).add(offset);
+      if (Math.abs(nextDist - stageCamDistTarget) < 0.5) stageCamDistTarget = null;
+    }
   }
 }
 
@@ -426,21 +443,27 @@ function updateShipModels(dt) {
   const pVis = primaryVisual().sub(origin);
   const lVis = lmVisual().sub(origin);
 
-  // primary attitude
+  // primary attitude — use a stable roll reference (never collinear pSun at launch)
   const pDir = craftAttitude(mission.primary, 'primary', dt);
   primaryAttitude = pDir.clone().normalize();
-  const pBody = nearestBodyForCraft(mission.primary);
-  const pSun = mission.sun.pos.clone().sub(mission.primary.pos).normalize();
-  const pForward = pSun.clone().projectOnPlane(primaryAttitude);
-  attitudeMatrixQuat(primaryAttitude, pForward, modelQuats.primary);
-  const targetPrimaryQ = modelQuats.primary.clone();
-  modelQuats.primary.slerp(targetPrimaryQ, 1); // analytic quaternion is already stable
+  const rollRefP = (mission.phase === 'prelaunch' || mission.phase === 'launch') && mission.leoNormal
+    ? mission.leoNormal
+    : Y_AXIS;
+  attitudeMatrixQuat(primaryAttitude, rollRefP, tmpQ);
+  if (dt > 0 && modelQuats.primary.dot(modelQuats.primary) > 0.5) {
+    modelQuats.primary.slerp(tmpQ, Math.min(1, dt * 12));
+  } else {
+    modelQuats.primary.copy(tmpQ);
+  }
 
   const lDir = craftAttitude(mission.lm, 'lm', dt);
   lmAttitude = lDir.clone().normalize();
-  const lSun = mission.sun.pos.clone().sub(mission.lm.pos).normalize();
-  const lForward = lSun.clone().projectOnPlane(lmAttitude);
-  attitudeMatrixQuat(lmAttitude, lForward, modelQuats.lm);
+  attitudeMatrixQuat(lmAttitude, Y_AXIS, tmpQ);
+  if (dt > 0 && modelQuats.lm.dot(modelQuats.lm) > 0.5) {
+    modelQuats.lm.slerp(tmpQ, Math.min(1, dt * 12));
+  } else {
+    modelQuats.lm.copy(tmpQ);
+  }
 
   if (reentryFx && mission.phase !== 'reentry') { reentryFx.visible = false; reentryFx2.visible = false; }
   const showSaturn = mission.primaryModel === 'saturn';
@@ -569,11 +592,8 @@ function updateShipModels(dt) {
 
 function surfaceQuatAt(upDir) {
   const local = upDir.clone().normalize();
-  const sun = mission.sun.pos.clone().sub(mission.earth.pos).normalize();
-  let forward = sun.projectOnPlane(local);
-  if (forward.lengthSq() < 1e-6) forward = new THREE.Vector3(0, 0, 1).projectOnPlane(local);
   const q = new THREE.Quaternion();
-  attitudeMatrixQuat(local, forward, q);
+  attitudeMatrixQuat(local, Y_AXIS, q);
   return q;
 }
 
@@ -810,6 +830,7 @@ function buildScene() {
   controls.target.set(0, 0, 0);
   controls.minDistance = 2;
   controls.maxDistance = 1.5e13;
+  controls.addEventListener('start', () => { stageCamDistTarget = null; });
 
   earthPad = createLaunchPad();
   earthPad.scale.setScalar(1.0);
@@ -938,7 +959,7 @@ function handleMissionEvent(type, payload) {
   } else if (type === 'staging') {
     if (ui) ui.toast(`${payload.stage} separation confirmed.`, 'success');
     spawnStagePuff(payload.stage);
-    if (autoDirector && focus === 'craft') setFocus('craft', { force: false });
+    if (autoDirector && focus === 'craft') stageCamDistTarget = focusDistance('craft');
   } else if (type === 'touchdown') {
     dust.burst();
     if (ui) ui.toast('Contact light. The Eagle has landed.', 'success', 6500);
@@ -1211,14 +1232,15 @@ function frame() {
     origin.copy(at);
 
     updateShipModels(dt);
-    updateBodies(dt);
-    updateFocusTarget();
+    updateFocusTarget(dt);
 
     if (focus === 'earth' || focus === 'moon' || focus === 'sun') {
       controls.minDistance = getFocusBodyVisualRadius(focus) * 1.03;
     }
 
     controls.update();
+    camera.updateMatrixWorld();
+    updateBodies(dt);
     updateLabels();
 
     if (performance.now() - lastOrbitUpdate > 240) {

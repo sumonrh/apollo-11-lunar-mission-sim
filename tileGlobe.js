@@ -176,13 +176,12 @@ export class SphericalTileOverlay {
     this.mode = mode; // 'earth' | 'moon'
     this.projection = mode === 'moon' ? 'equirectangular' : 'mercator';
     this.minZoom = mode === 'moon' ? 1 : 2;
-    this.maxZoom = mode === 'moon' ? 8 : 12;
+    this.maxZoom = mode === 'moon' ? 8 : 11;
     this.createMaterial = createMaterial;
     this.maxCache = maxCache;
     this.maxConcurrent = maxConcurrent;
 
     this.group = new THREE.Group();
-    this.group.renderOrder = 1;
     this.tiles = new Map(); // key -> node
     this.boundsCache = new Map();
     this.inFlight = 0;
@@ -398,11 +397,15 @@ export class SphericalTileOverlay {
     const camVec = camera.position.clone().sub(bodyGroup.position);
     const camDist = camVec.length();
     const altRatio = (camDist - radius) / Math.max(radius, 1);
-    if (altRatio > 18.0 || altRatio < -0.25) {
+    const minAltRatio = this.mode === 'earth' ? 0.0018 : -0.25;
+    if (altRatio > 18.0 || altRatio < minAltRatio) {
       this.group.visible = false;
       this.activeCount = 0;
       return;
     }
+    const lowAltFade = this.mode === 'earth'
+      ? clamp((altRatio - 0.0018) / 0.0022, 0, 1)
+      : 1;
 
     if (this.mode === 'earth' && this.googleKey && !this.googleSession) {
       this._ensureGoogleSession();
@@ -556,7 +559,7 @@ export class SphericalTileOverlay {
         entry.mesh.visible = true;
         entry.opacity = Math.min(1, entry.opacity + dt * 5.0);
         if (entry.mat.uniforms?.uTileOpacity) {
-          entry.mat.uniforms.uTileOpacity.value = entry.opacity;
+          entry.mat.uniforms.uTileOpacity.value = entry.opacity * lowAltFade;
         }
         visibleCount++;
       } else {

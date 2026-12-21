@@ -126,21 +126,25 @@ export function createStarfield() {
   }
   ctx.restore();
 
-  // Stars
+  // Stars (uniform spherical distribution with equirectangular longitude compensation)
   const colors = ['255,255,255', '200,220,255', '255,228,190', '175,200,255', '255,180,150'];
   for (let i = 0; i < 16000; i++) {
     const x = rnd() * w;
-    const y = rnd() * h;
-    const r = rnd() < 0.985 ? 0.35 + rnd() * 0.8 : 1.2 + rnd() * 1.8;
+    const sinLat = rnd() * 2 - 1;
+    const lat = Math.asin(sinLat);
+    const cosLat = Math.max(0.14, Math.cos(lat));
+    const y = (0.5 - lat / Math.PI) * h;
+    const r = rnd() < 0.985 ? 0.35 + rnd() * 0.8 : 1.2 + rnd() * 1.6;
+    const rx = Math.min(r / cosLat, r * 6);
     const a = 0.25 + rnd() * 0.75;
     ctx.fillStyle = `rgba(${colors[Math.floor(rnd() * colors.length)]},${a})`;
     ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.ellipse(x, y, rx, r, 0, 0, Math.PI * 2);
     ctx.fill();
-    if (r > 1.7) {
+    if (r > 1.7 && cosLat > 0.35) {
       ctx.fillStyle = `rgba(255,255,255,${a * 0.14})`;
       ctx.beginPath();
-      ctx.arc(x, y, r * 4.5, 0, Math.PI * 2);
+      ctx.ellipse(x, y, rx * 4.0, r * 4.0, 0, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -430,6 +434,7 @@ export class Plume {
       this.mat,
     );
     this.cone.position.y = -length / 2;
+    this.cone.frustumCulled = false;
     this.cone.renderOrder = 4;
     this.group.add(this.cone);
 
@@ -451,6 +456,7 @@ export class Plume {
       this.coreMat,
     );
     this.core.position.y = -(length * 0.78) / 2;
+    this.core.frustumCulled = false;
     this.core.renderOrder = 5;
     this.group.add(this.core);
 
@@ -493,6 +499,7 @@ export class Plume {
       opacity: 0,
     }));
     this.glow.scale.setScalar(radius * 6.5);
+    this.glow.frustumCulled = false;
     this.glow.renderOrder = 5;
     this.group.add(this.glow);
 
@@ -1287,6 +1294,10 @@ export class SaturnV {
     this.plumes.ic = new Plume({ radius: 4.8, length: 68, color: 0xff9b38, smoke: true, light: true });
     this.plumes.ic.group.position.set(0, -2.8, 0);
     sic.add(this.plumes.ic.group);
+    // S-IC/S-II interstage drops with S-IC so S-II's 5 J-2 engines are cleanly exposed after staging
+    const interstage = new THREE.Mesh(new THREE.CylinderGeometry(5.05, 5.05, 5.5, 48, 1, true), black());
+    interstage.position.y = 45.3;
+    sic.add(interstage);
     this.parts.sIC = sic;
     this.group.add(sic);
 
@@ -1297,9 +1308,6 @@ export class SaturnV {
       new THREE.MeshStandardMaterial({ map: livery, roughness: 0.55, metalness: 0.1, color: 0xf3f0e4 }));
     siiBody.position.y = s2Base + 12.4;
     sii.add(siiBody);
-    const interstage = new THREE.Mesh(new THREE.CylinderGeometry(5.05, 5.05, 5.5, 48, 1, true), black());
-    interstage.position.y = 45.3;
-    sii.add(interstage);
     const s2band = new THREE.Mesh(new THREE.CylinderGeometry(5.06, 5.06, 1.0, 48, 1, true), black());
     s2band.position.y = s2Base + 23.8;
     sii.add(s2band);
@@ -1312,18 +1320,19 @@ export class SaturnV {
     const s2Center = makeBell(1.2, 2.4);
     s2Center.position.set(0, s2Base + 0.3, 0);
     sii.add(s2Center);
-    this.plumes.sii = new Plume({ radius: 3.6, length: 38, color: 0xffb85c });
+    this.plumes.sii = new Plume({ radius: 3.6, length: 42, color: 0xffb85c });
     this.plumes.sii.group.position.set(0, s2Base - 1.8, 0);
     sii.add(this.plumes.sii.group);
+    // S-II/S-IVB interstage frustum drops with S-II so S-IVB's J-2 engine is cleanly exposed
+    const adapter = new THREE.Mesh(new THREE.CylinderGeometry(3.3, 5.05, 6.0, 40, 1, true), white());
+    adapter.position.y = 75.5;
+    sii.add(adapter);
     this.parts.sII = sii;
     this.group.add(sii);
 
     // --- S-IVB: 17.8 m, 6.6 m; starts at y=78.5
     const s4Base = 78.5;
     const sivb = new THREE.Group();
-    const adapter = new THREE.Mesh(new THREE.CylinderGeometry(3.3, 5.05, 6.0, 40, 1, true), white());
-    adapter.position.y = 75.5;
-    sivb.add(adapter);
     const s4Body = new THREE.Mesh(new THREE.CylinderGeometry(3.3, 3.3, 17.8, 40, 1, true),
       new THREE.MeshStandardMaterial({ map: livery, roughness: 0.55, metalness: 0.1, color: 0xf3f0e4 }));
     s4Body.position.y = s4Base + 8.9;
@@ -1334,7 +1343,7 @@ export class SaturnV {
     const j2 = makeBell(1.3, 3.0);
     j2.position.y = s4Base + 0.1;
     sivb.add(j2);
-    this.plumes.sivb = new Plume({ radius: 2.2, length: 24, color: 0x99ccff });
+    this.plumes.sivb = new Plume({ radius: 2.6, length: 30, color: 0x9ad4ff });
     this.plumes.sivb.group.position.set(0, s4Base - 1.5, 0);
     sivb.add(this.plumes.sivb.group);
     this.parts.sIVB = sivb;
